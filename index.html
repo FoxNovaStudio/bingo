@@ -103,6 +103,11 @@
         .name-input.err { border-color: var(--red); }
         .name-hint { font-size: 13px; color: #7f8c8d; margin: 6px 0 6px 0; }
         .name-hint.err { color: var(--red); font-weight: bold; }
+        .photo-box { display: flex; flex-direction: column; align-items: center; gap: 6px; margin: 4px 0 10px; }
+        .photo-box img { width: 72px; height: 72px; border-radius: 50%; object-fit: cover; border: 2px solid #bdc3c7; }
+        .photo-box img[hidden], .photo-box button[hidden] { display: none; }
+        .photo-pick, .photo-clear { font: inherit; font-size: 14px; padding: 8px 14px; border-radius: 10px; border: 1px solid #bdc3c7; background: #fff; color: #2c3e50; cursor: pointer; }
+        .photo-clear { color: #c0392b; }
         #tv-scan-reader { width: 100%; min-height: 220px; background: #000; border-radius: 10px; overflow: hidden; margin: 12px 0; }
         #tv-scan-reader video { width: 100%; height: 100%; object-fit: cover; display: block; }
         .scan-hint { font-size: 14px; color: #7f8c8d; min-height: 1.4em; margin: 0 0 6px; }
@@ -125,6 +130,12 @@
         <div id="name-box" style="display:none; margin-bottom:6px;">
             <input id="player-name" class="name-input" maxlength="24" placeholder="Nimi tai nimimerkki" autocomplete="off" aria-label="Nimi">
             <div id="name-hint" class="name-hint">Nimi näkyy tarkistajalle ja on mukana lisäarvonnassa.</div>
+            <div class="photo-box">
+                <img id="photo-preview" alt="Profiilikuva" hidden>
+                <label class="photo-pick" id="photo-pick-label">Lisää profiilikuva (valinnainen)<input id="photo-input" type="file" accept="image/*" hidden></label>
+                <button type="button" id="photo-clear" class="photo-clear" hidden>Poista kuva</button>
+                <div id="photo-hint" class="name-hint" style="margin:0;">Kuva näkyy vain, jos voitat lisäarvonnassa.</div>
+            </div>
         </div>
         <div id="code-entry" style="display:none;">
             <input id="code-input" class="code-input" inputmode="numeric" pattern="[0-9]*" maxlength="3" placeholder="Pelin koodi" autocomplete="off" aria-label="Pelin koodi"
@@ -10306,6 +10317,49 @@ return module.exports;})();
     let playerName = '';
     let myJoin = 'none';   // 'none' | 'pending' | 'ok' | 'fail'
     let myMsg = '';
+    let myPhoto = '', photoSent = false;   // valinnainen profiilikuva (pieni JPEG data-URL), lähtee peliin erillisenä viestinä
+
+    /* Kuva pienennetään ja rajataan neliöksi, jotta se mahtuu viestiin (alle ~3,5 kt). */
+    function resizePhoto(file) {
+        return new Promise((resolve, reject) => {
+            const url = URL.createObjectURL(file);
+            const img = new Image();
+            img.onload = () => {
+                URL.revokeObjectURL(url);
+                const m = Math.min(img.naturalWidth, img.naturalHeight);
+                if (!m) { reject(new Error('tyhjä kuva')); return; }
+                for (const size of [96, 80, 64, 48]) {
+                    const c = document.createElement('canvas');
+                    c.width = c.height = size;
+                    c.getContext('2d').drawImage(img, (img.naturalWidth - m) / 2, (img.naturalHeight - m) / 2, m, m, 0, 0, size, size);
+                    for (let q = 0.7; q >= 0.3; q -= 0.1) {
+                        const out = c.toDataURL('image/jpeg', q);
+                        if (out.length <= 3500) { resolve(out); return; }
+                    }
+                }
+                reject(new Error('kuva liian suuri'));
+            };
+            img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('kuvaa ei voi lukea')); };
+            img.src = url;
+        });
+    }
+    function showPhoto() {
+        const pv = document.getElementById('photo-preview');
+        pv.hidden = !myPhoto;
+        if (myPhoto) pv.src = myPhoto; else pv.removeAttribute('src');
+        document.getElementById('photo-clear').hidden = !myPhoto;
+        document.getElementById('photo-pick-label').firstChild.nodeValue = myPhoto ? 'Vaihda kuva' : 'Lisää profiilikuva (valinnainen)';
+    }
+    document.getElementById('photo-input').addEventListener('change', async (e) => {
+        const file = e.target.files && e.target.files[0];
+        e.target.value = '';
+        if (!file) return;
+        const hint = document.getElementById('photo-hint');
+        try { myPhoto = await resizePhoto(file); photoSent = false; hint.classList.remove('err'); hint.textContent = 'Kuva näkyy vain, jos voitat lisäarvonnassa.'; }
+        catch (err) { hint.classList.add('err'); hint.textContent = 'Kuvaa ei voitu käyttää, kokeile toista kuvaa.'; }
+        showPhoto();
+    });
+    document.getElementById('photo-clear').addEventListener('click', () => { myPhoto = ''; photoSent = false; showPhoto(); });
 
     function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
@@ -10363,9 +10417,14 @@ return module.exports;})();
         myJoin = 'pending';
         joinStatus('Ilmoittaudutaan tarkistajalle…', '');
         const ok = await relayPublish(myMsg);
+        let photoOk = true;
+        if (ok && myPhoto && !photoSent) {
+            photoOk = await relayPublish(JSON.stringify({ t: 'p', id: MY_ID, img: myPhoto }));
+            photoSent = photoOk;
+        }
         myJoin = ok ? 'ok' : 'fail';
-        joinStatus(ok ? 'Mukana pelissä ✓' : 'Ei yhteyttä tarkistajaan (' + relayErr + ') – yritetään uudelleen', ok ? '' : '#c0392b');
-        if (!ok && joinRound < 20) {
+        joinStatus(ok ? 'Mukana pelissä ✓' + (myPhoto && !photoOk ? ' (kuvaa ei saatu vielä lähetettyä)' : '') : 'Ei yhteyttä tarkistajaan (' + relayErr + ') – yritetään uudelleen', ok ? '' : '#c0392b');
+        if ((!ok || !photoOk) && joinRound < 20) {
             joinRound++;
             setTimeout(joinMyGame, 45000 + Math.random() * 15000);
         }
@@ -10639,7 +10698,7 @@ return module.exports;})();
                 if (!isNaN(n)) marked.push(n);
             });
             sessionStorage.setItem(STORE_KEY, JSON.stringify({
-                code: GAME_CODE, id: MY_ID, name: playerName, type: boardType, cols: boardCols, marked: marked, time: boardTime, ts: Date.now()
+                code: GAME_CODE, id: MY_ID, name: playerName, photo: myPhoto, type: boardType, cols: boardCols, marked: marked, time: boardTime, ts: Date.now()
             }));
         } catch (e) {}
     }
@@ -10654,6 +10713,7 @@ return module.exports;})();
             typeof sv.id !== 'string' || Date.now() - sv.ts > 12 * 3600 * 1000) return false;
 
         MY_ID = sv.id; playerName = sv.name || '';
+        myPhoto = (typeof sv.photo === 'string' && sv.photo.length <= 3500) ? sv.photo : '';
         document.getElementById('setup').style.display = 'none';
         document.getElementById('game-area').style.display = 'block';
         boardTime = sv.time || '';
