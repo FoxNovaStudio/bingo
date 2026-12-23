@@ -10285,6 +10285,11 @@ return module.exports;})();
     // Nimi ja kortti lähetetään ntfy.sh-viestipalveluun: pelinjohtaja arpoo nimistä lisäarvonnan
     // ja tarkistaja näkee pelaajat ja kortit. Paperilappupelaajat liittyvät lapun numerolla.
     const RELAY_BASE = 'https://ntfy.sh/';
+    /* Vaihtoehtoinen viestipalvelu: Firebase Realtime Database (Googlen palvelu, toimii yleensä kaikissa verkoissa).
+       Liitä tähän tietokannan osoite, esim. 'https://oma-projekti-default-rtdb.europe-west1.firebasedatabase.app'.
+       Tyhjänä käytetään ntfy.sh-palvelua. Sama osoite pitää olla sekä johtajan että pelaajan tiedostossa. */
+    const DB_URL = 'https://bingo-a23e9-default-rtdb.europe-west1.firebasedatabase.app';
+    function dbTopicUrl(topic) { return DB_URL.replace(/\/+$/, '') + '/bingo/' + topic + '.json'; }
     const TOPIC_PREFIX = 'suomibingo-';
     const GAME_CODE = (function () {
         const p = new URLSearchParams(location.search).get('peli');
@@ -10304,6 +10309,23 @@ return module.exports;})();
 
     function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
+/* Kiertotie: jos POST-lähetys ei pääse selaimesta läpi, viesti lähetetään GET-pyynnöllä (/publish) ja varmistetaan hakemalla */
+    async function relayPublishGet(base, topic, text) {
+      try { await fetch(base + topic + '/publish?message=' + encodeURIComponent(String(text)), { mode: 'no-cors' }); }
+      catch (e) { return false; }
+      // Palvelu tallentaa viestin hetken kuluttua, joten varmistetaan muutaman kerran
+      for (const wait of [800, 1500, 3000]) {
+        await new Promise((r) => setTimeout(r, wait));
+        try {
+          const r = await fetch(base + topic + '/json?poll=1&since=all');
+          if (!r.ok) continue;
+          const txt = await r.text();
+          if (txt.split('\n').some((l) => { try { return JSON.parse(l).message === String(text); } catch (e) { return false; } })) return true;
+        } catch (e) { /* uusi yritys */ }
+      }
+      return false;
+    }
+
     // Lähettää viestin peliin. Yrittää uudelleen, jos palvelu on kiireinen tai verkko katkeaa.
     let relayErr = '';
     async function relayPublish(text) {
@@ -10311,12 +10333,18 @@ return module.exports;})();
             try {
                 const ctl = new AbortController();
                 const t = setTimeout(() => ctl.abort(), 8000);
-                const res = await fetch(RELAY_BASE + TOPIC_PREFIX + GAME_CODE.toLowerCase(), { method: 'POST', body: String(text), signal: ctl.signal });
+                const topicName = TOPIC_PREFIX + GAME_CODE.toLowerCase();
+                const res = DB_URL
+                    ? await fetch(dbTopicUrl(topicName), { method: 'POST', body: JSON.stringify({ m: String(text) }), signal: ctl.signal })
+                    : await fetch(RELAY_BASE + topicName, { method: 'POST', body: String(text), signal: ctl.signal });
                 clearTimeout(t);
                 if (res.ok) { relayErr = ''; return true; }
                 relayErr = 'HTTP ' + res.status;
                 if (res.status >= 400 && res.status < 500 && res.status !== 429) return false;   // pysyvä virhe
-            } catch (e) { relayErr = 'ei yhteyttä palveluun'; }
+            } catch (e) {
+                relayErr = 'ei yhteyttä palveluun';
+                if (!DB_URL && await relayPublishGet(RELAY_BASE, TOPIC_PREFIX + GAME_CODE.toLowerCase(), text)) { relayErr = ''; return true; }
+            }
             await sleep(4000 + Math.random() * 8000);
         }
         return false;
@@ -10440,7 +10468,7 @@ return module.exports;})();
     // pelaajan ei tarvitse odottaa sitä erikseen. Tarvitaan sekä kortin koon päättelyyn (jos koodi kirjoitettiin
     // käsin eikä QR:n mukana tullut &t=) että lapun valmiiksi merkitsemiseen, jos liitytään kesken pelin.
     function fetchCurrentState() {
-        if (!GAME_CODE) return Promise.resolve(null);
+        if (!GAME_CODE || DB_URL) return Promise.resolve(null);
         return (async () => {
             try {
                 const ctl = new AbortController();
