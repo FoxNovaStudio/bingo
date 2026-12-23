@@ -154,6 +154,7 @@
     <div id="game-area">
         <button type="button" class="fs-btn" hidden>Koko näyttö</button>
         <div class="board-info">Luotu: <span id="board-time"></span></div>
+        <div id="join-status" class="board-info"></div>
         <table class="bingo-table" id="bingo-board"></table>
         <div style="margin-top: 20px; display: flex; flex-direction: column; align-items: center;">
             <button class="btn btn-red" style="width: 200px; padding: 10px; font-size: 14px;" onclick="openQuitModal()">Lopeta peli</button>
@@ -10304,6 +10305,7 @@ return module.exports;})();
     function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
     // Lähettää viestin peliin. Yrittää uudelleen, jos palvelu on kiireinen tai verkko katkeaa.
+    let relayErr = '';
     async function relayPublish(text) {
         for (let attempt = 0; attempt < 8; attempt++) {
             try {
@@ -10311,9 +10313,10 @@ return module.exports;})();
                 const t = setTimeout(() => ctl.abort(), 8000);
                 const res = await fetch(RELAY_BASE + TOPIC_PREFIX + GAME_CODE.toLowerCase(), { method: 'POST', body: String(text), signal: ctl.signal });
                 clearTimeout(t);
-                if (res.ok) return true;
+                if (res.ok) { relayErr = ''; return true; }
+                relayErr = 'HTTP ' + res.status;
                 if (res.status >= 400 && res.status < 500 && res.status !== 429) return false;   // pysyvä virhe
-            } catch (e) { /* verkkovirhe -> uusi yritys */ }
+            } catch (e) { relayErr = 'ei yhteyttä palveluun'; }
             await sleep(4000 + Math.random() * 8000);
         }
         return false;
@@ -10322,12 +10325,18 @@ return module.exports;})();
     // Liittyy peliin täysin taustalla, ei näytä mitään pelaajalle – hän on mukana automaattisesti.
     // relayPublish yrittää jo itsessään ~8 kertaa; jos sekin epäonnistuu, koko liittyminen yritetään
     // vielä uudelleen muutaman kerran, siltä varalta että verkko oli hetken poikki.
+    function joinStatus(text, color) {
+        const el = document.getElementById('join-status');
+        if (el) { el.textContent = text; el.style.color = color; }
+    }
     let joinRound = 0;
     async function joinMyGame() {
         if (!GAME_CODE || !myMsg) return;
         myJoin = 'pending';
+        joinStatus('Ilmoittaudutaan tarkistajalle…', '');
         const ok = await relayPublish(myMsg);
         myJoin = ok ? 'ok' : 'fail';
+        joinStatus(ok ? 'Mukana pelissä ✓' : 'Ei yhteyttä tarkistajaan (' + relayErr + ') – yritetään uudelleen', ok ? '' : '#c0392b');
         if (!ok && joinRound < 20) {
             joinRound++;
             setTimeout(joinMyGame, 45000 + Math.random() * 15000);
